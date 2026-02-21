@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AR Детектор</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; color: #0f0; font-family: 'Courier New', monospace; overflow: hidden; }
+  
+  #container { position: relative; width: 100vw; height: 100vh; }
+  
+  video { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+  
+  canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; transform: scaleX(-1); }
+  
+  #ui { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; }
+  
+  #header {
+    position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
+    background: rgba(0,0,0,0.7); border: 1px solid #0f0;
+    padding: 5px 15px; font-size: 12px; letter-spacing: 3px; color: #0f0;
+    text-shadow: 0 0 10px #0f0;
+  }
+  
+  #status {
+    position: absolute; bottom: 100px; left: 50%; transform: translateX(-50%);
+    background: rgba(0,0,0,0.8); border: 1px solid #0ff;
+    padding: 8px 20px; font-size: 14px; color: #0ff;
+    text-shadow: 0 0 8px #0ff; white-space: nowrap;
+    transition: all 0.3s;
+  }
+
+  #controls {
+    position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 10px; z-index: 20;
+  }
+  
+  button {
+    background: rgba(0,0,0,0.8); border: 1px solid #0f0; color: #0f0;
+    padding: 10px 18px; font-family: 'Courier New'; font-size: 13px;
+    cursor: pointer; transition: all 0.2s; letter-spacing: 1px;
+  }
+  button:hover { background: #0f0; color: #000; box-shadow: 0 0 15px #0f0; }
+  button.active { background: #0f0; color: #000; }
+
+  #loading {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    text-align: center; z-index: 100;
+  }
+  #loading h2 { color: #0f0; font-size: 18px; margin-bottom: 10px; text-shadow: 0 0 10px #0f0; }
+  #loading p { color: #0a0; font-size: 12px; }
+  .spinner {
+    width: 50px; height: 50px; border: 3px solid #030;
+    border-top: 3px solid #0f0; border-radius: 50%;
+    animation: spin 1s linear infinite; margin: 20px auto;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  #fps {
+    position: absolute; top: 45px; left: 10px;
+    color: #0f0; font-size: 10px; opacity: 0.7;
+  }
+
+  /* Scanline effect */
+  #scanline {
+    position: absolute; top: 0; left: 0; width: 100%; height: 2px;
+    background: rgba(0,255,0,0.3); animation: scan 3s linear infinite;
+    pointer-events: none; z-index: 5;
+  }
+  @keyframes scan { from { top: 0; } to { top: 100%; } }
+
+  /* Corner decorations */
+  .corner {
+    position: absolute; width: 20px; height: 20px;
+    border-color: #0f0; border-style: solid; z-index: 11;
+  }
+  .tl { top: 5px; left: 5px; border-width: 2px 0 0 2px; }
+  .tr { top: 5px; right: 5px; border-width: 2px 2px 0 0; }
+  .bl { bottom: 5px; left: 5px; border-width: 0 0 2px 2px; }
+  .br { bottom: 5px; right: 5px; border-width: 0 2px 2px 0; }
+</style>
+</head>
+<body>
+
+<div id="container">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  
+  <div id="scanline"></div>
+  <div class="corner tl"></div>
+  <div class="corner tr"></div>
+  <div class="corner bl"></div>
+  <div class="corner br"></div>
+
+  <div id="ui">
+    <div id="header">◈ AR VISION SYSTEM v1.0 ◈</div>
+    <div id="fps">FPS: --</div>
+    <div id="status">⟳ ИНИЦИАЛИЗАЦИЯ...</div>
+  </div>
+
+  <div id="loading">
+    <h2>⟳ ЗАГРУЗКА ИИ</h2>
+    <div class="spinner"></div>
+    <p>Загрузка моделей детекции...</p>
+    <p id="loadMsg">Подождите ~10 секунд</p>
+  </div>
+
+  <div id="controls">
+    <button id="btnFront" class="active" onclick="switchCamera('front')">📱 ФРОНТ</button>
+    <button id="btnBack" onclick="switchCamera('back')">📷 ЗАДНЯЯ</button>
+    <button id="btnPixel" onclick="togglePixel()">🔲 ПИКСЕЛИ</button>
+  </div>
+</div>
+
+<!-- TensorFlow.js + модели -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.10.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/face-detection@1.0.1/dist/face-detection.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/hand-pose-detection@2.0.0/dist/hand-pose-detection.js"></script>
+
+<script>
+// ═══════════════════════════════════════
+//  AR DETECTOR — основная логика
+// ═══════════════════════════════════════
+
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const loadingEl = document.getElementById('loading');
+const fpsEl = document.getElementById('fps');
+
+let faceDetector = null;
+let handDetector = null;
+let currentCamera = 'user'; // 'user' = фронтальная
+let usePixelEffect = true;
+let currentStream = null;
+let animFrame = null;
+
+let lastTime = 0;
+let frameCount = 0;
+let fps = 0;
+
+// ── Запуск ──────────────────────────────
+async function init() {
+  updateLoad('Загрузка TensorFlow...');
+  await tf.ready();
+  
+  updateLoad('Загрузка детектора лиц...');
+  try {
+    const faceModel = faceDetection.SupportedModels.MediaPipeFaceDetector;
+    faceDetector = await faceDetection.createDetector(faceModel, {
+      runtime: 'tfjs',
+      maxFaces: 5,
+    });
+  } catch(e) { console.warn('Face detector error:', e); }
+
+  updateLoad('Загрузка детектора рук...');
+  try {
+    const handModel = handPoseDetection.SupportedModels.MediaPipeHands;
+    handDetector = await handPoseDetection.createDetector(handModel, {
+      runtime: 'tfjs',
+      maxHands: 2,
+    });
+  } catch(e) { console.warn('Hand detector error:', e); }
+
+  updateLoad('Запуск камеры...');
+  await startCamera('user');
+  
+  loadingEl.style.display = 'none';
+  detect();
+}
+
+function updateLoad(msg) {
+  document.getElementById('loadMsg').textContent = msg;
+}
+
+// ── Камера ──────────────────────────────
+async function startCamera(facing) {
+  if (currentStream) {
+    currentStream.getTracks().forEach(t => t.stop());
+  }
+  
+  const constraints = {
+    video: {
+      facingMode: facing,
+      width: { ideal: 1280 },
+      height: { ideal: 720 }
+    }
+  };
+
+  try {
+    currentStream = await navigator.mediaDevices.getUserMedia(constraints);
+    video.srcObject = currentStream;
+    await new Promise(r => video.onloadedmetadata = r);
+    video.play();
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+  } catch(e) {
+    statusEl.textContent = '❌ НЕТ ДОСТУПА К КАМЕРЕ';
+    statusEl.style.color = '#f00';
+  }
+}
+
+function switchCamera(type) {
+  document.getElementById('btnFront').classList.toggle('active', type === 'front');
+  document.getElementById('btnBack').classList.toggle('active', type === 'back');
+  currentCamera = type === 'front' ? 'user' : 'environment';
+  
+  if (animFrame) cancelAnimationFrame(animFrame);
+  startCamera(currentCamera).then(() => detect());
+}
+
+function togglePixel() {
+  usePixelEffect = !usePixelEffect;
+  document.getElementById('btnPixel').classList.toggle('active', usePixelEffect);
+}
+
+// ── Детекция ────────────────────────────
+async function detect() {
+  if (video.readyState < 2) {
+    animFrame = requestAnimationFrame(detect);
+    return;
+  }
+
+  // FPS
+  frameCount++;
+  const now = performance.now();
+  if (now - lastTime >= 1000) {
+    fps = frameCount;
+    frameCount = 0;
+    lastTime = now;
+    fpsEl.textContent = `FPS: ${fps}`;
+  }
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  let detections = { faces: [], hands: [] };
+
+  try {
+    if (faceDetector) {
+      detections.faces = await faceDetector.estimateFaces(video);
+    }
+  } catch(e) {}
+
+  try {
+    if (handDetector) {
+      detections.hands = await handDetector.estimateHands(video);
+    }
+  } catch(e) {}
+
+  drawDetections(detections);
+  updateStatus(detections);
+
+  animFrame = requestAnimationFrame(detect);
+}
+
+// ── Рисование ───────────────────────────
+function drawDetections({ faces, hands }) {
+  
+  // === ЛИЦА ===
+  faces.forEach((face, i) => {
+    const box = face.box;
+    const { xMin, yMin, width, height } = box;
+
+    if (usePixelEffect) {
+      pixelateRegion(xMin, yMin, width, height, 12);
+    }
+
+    // Рамка
+    ctx.strokeStyle = '#00ff00';
+    ctx.lineWidth = 2;
+    ctx.shadowColor = '#00ff00';
+    ctx.shadowBlur = 15;
+    drawHackerBox(xMin, yMin, width, height);
+
+    // Подпись
+    drawLabel(xMin + width / 2, yMin - 10, `👤 ЛИЦО #${i + 1}`, '#00ff00');
+
+    // Угловые маркеры
+    drawCornerMarkers(xMin, yMin, width, height, '#00ff00');
+
+    // Ключевые точки
+    if (face.keypoints) {
+      face.keypoints.forEach(kp => {
+        ctx.fillStyle = '#0ff';
+        ctx.shadowColor = '#0ff';
+        ctx.shadowBlur = 5;
+        ctx.beginPath();
+        ctx.arc(kp.x, kp.y, 3, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+  });
+
+  // === РУКИ ===
+  hands.forEach((hand, i) => {
+    const kps = hand.keypoints;
+    if (!kps || kps.length === 0) return;
+
+    // Найти bounds
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    kps.forEach(k => {
+      minX = Math.min(minX, k.x); minY = Math.min(minY, k.y);
+      maxX = Math.max(maxX, k.x); maxY = Math.max(maxY, k.y);
+    });
+    const pad = 20;
+    const bx = minX - pad, by = minY - pad;
+    const bw = maxX - minX + pad * 2, bh = maxY - minY + pad * 2;
+
+    if (usePixelEffect) {
+      pixelateRegion(bx, by, bw, bh, 8);
+    }
+
+    // Рамка руки
+    ctx.strokeStyle = '#ff6600';
+    ctx.shadowColor = '#ff6600';
+    ctx.shadowBlur = 15;
+    drawHackerBox(bx, by, bw, bh);
+
+    // Подпись
+    const handLabel = hand.handedness === 'Left' ? '✋ ЛЕВО' : '✋ ПРАВО';
+    drawLabel(bx + bw / 2, by - 10, handLabel, '#ff6600');
+
+    // Скелет руки
+    drawHandSkeleton(kps);
+
+    // Жест
+    const gesture = detectGesture(kps);
+    if (gesture) {
+      drawLabel(bx + bw / 2, by + bh + 25, gesture, '#ff0');
+    }
+  });
+
+  // Сканлайн эффект на canvas
+  ctx.shadowBlur = 0;
+}
+
+// ── Пикселизация ────────────────────────
+function pixelateRegion(x, y, w, h, blockSize) {
+  x = Math.max(0, Math.floor(x));
+  y = Math.max(0, Math.floor(y));
+  w = Math.min(canvas.width - x, Math.floor(w));
+  h = Math.min(canvas.height - y, Math.floor(h));
+  if (w <= 0 || h <= 0) return;
+
+  // Рисуем видео на offscreen
+  const tmp = document.createElement('canvas');
+  tmp.width = w; tmp.height = h;
+  const tc = tmp.getContext('2d');
+  tc.drawImage(video, x, y, w, h, 0, 0, w, h);
+
+  // Пикселизируем
+  const data = tc.getImageData(0, 0, w, h);
+  const out = tc.createImageData(w, h);
+
+  for (let py = 0; py < h; py += blockSize) {
+    for (let px = 0; px < w; px += blockSize) {
+      // Средний цвет блока
+      let r = 0, g = 0, b = 0, count = 0;
+      for (let dy = 0; dy < blockSize && py + dy < h; dy++) {
+        for (let dx = 0; dx < blockSize && px + dx < w; dx++) {
+          const idx = ((py + dy) * w + (px + dx)) * 4;
+          r += data.data[idx]; g += data.data[idx+1]; b += data.data[idx+2];
+          count++;
+        }
+      }
+      r /= count; g /= count; b /= count;
+
+      // Залить блок
+      for (let dy = 0; dy < blockSize && py + dy < h; dy++) {
+        for (let dx = 0; dx < blockSize && px + dx < w; dx++) {
+          const idx = ((py + dy) * w + (px + dx)) * 4;
+          out.data[idx] = r; out.data[idx+1] = g; out.data[idx+2] = b; out.data[idx+3] = 220;
+        }
+      }
+    }
+  }
+  tc.putImageData(out, 0, 0);
+  ctx.drawImage(tmp, x, y);
+}
+
+// ── UI элементы ─────────────────────────
+function drawHackerBox(x, y, w, h) {
+  ctx.strokeRect(x, y, w, h);
+  // Внутренняя рамка
+  ctx.globalAlpha = 0.3;
+  ctx.strokeRect(x + 3, y + 3, w - 6, h - 6);
+  ctx.globalAlpha = 1;
+}
+
+function drawCornerMarkers(x, y, w, h, color) {
+  const s = 15;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 3;
+  const corners = [[x,y],[x+w,y],[x,y+h],[x+w,y+h]];
+  corners.forEach(([cx, cy]) => {
+    const dx = cx === x ? 1 : -1;
+    const dy = cy === y ? 1 : -1;
+    ctx.beginPath();
+    ctx.moveTo(cx + dx * s, cy);
+    ctx.lineTo(cx, cy);
+    ctx.lineTo(cx, cy + dy * s);
+    ctx.stroke();
+  });
+}
+
+function drawLabel(x, y, text, color) {
+  ctx.font = 'bold 14px Courier New';
+  ctx.textAlign = 'center';
+  const w = ctx.measureText(text).width + 16;
+  
+  ctx.fillStyle = 'rgba(0,0,0,0.8)';
+  ctx.fillRect(x - w/2, y - 18, w, 22);
+  
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 8;
+  ctx.strokeRect(x - w/2, y - 18, w, 22);
+  
+  ctx.fillStyle = color;
+  ctx.fillText(text, x, y - 1);
+  ctx.shadowBlur = 0;
+}
+
+function drawHandSkeleton(kps) {
+  const connections = [
+    [0,1],[1,2],[2,3],[3,4],       // большой
+    [0,5],[5,6],[6,7],[7,8],       // указательный
+    [0,9],[9,10],[10,11],[11,12],  // средний
+    [0,13],[13,14],[14,15],[15,16],// безымянный
+    [0,17],[17,18],[18,19],[19,20],// мизинец
+    [5,9],[9,13],[13,17]           // ладонь
+  ];
+
+  ctx.strokeStyle = 'rgba(255,100,0,0.8)';
+  ctx.lineWidth = 2;
+  ctx.shadowColor = '#ff6600';
+  ctx.shadowBlur = 5;
+
+  connections.forEach(([a, b]) => {
+    if (kps[a] && kps[b]) {
+      ctx.beginPath();
+      ctx.moveTo(kps[a].x, kps[a].y);
+      ctx.lineTo(kps[b].x, kps[b].y);
+      ctx.stroke();
+    }
+  });
+
+  kps.forEach(kp => {
+    ctx.fillStyle = '#ff0';
+    ctx.shadowColor = '#ff0';
+    ctx.beginPath();
+    ctx.arc(kp.x, kp.y, 4, 0, Math.PI * 2);
+    ctx.fill();
+  });
+}
+
+// ── Определение жеста ───────────────────
+function detectGesture(kps) {
+  if (kps.length < 21) return null;
+  
+  // Простое определение: пальцы вверх
+  const fingertips = [4, 8, 12, 16, 20];
+  const bases = [3, 6, 10, 14, 18];
+  
+  let openCount = 0;
+  fingertips.forEach((tip, i) => {
+    if (kps[tip].y < kps[bases[i]].y) openCount++;
+  });
+
+  if (openCount >= 4) return '🖐 ОТКРЫТАЯ ЛАДОНЬ';
+  if (openCount === 1 && kps[8].y < kps[6].y) return '☝ УКАЗАТЕЛЬНЫЙ';
+  if (openCount === 2) return '✌ VICTORY';
+  if (openCount === 0) return '✊ КУЛАК';
+  return `${openCount} ПАЛЬЦ${openCount > 1 ? 'А' : 'ЕЦ'}`;
+}
+
+// ── Статус ──────────────────────────────
+function updateStatus({ faces, hands }) {
+  const parts = [];
+  if (faces.length > 0) parts.push(`👤 ${faces.length} ЛИЦО`);
+  if (hands.length > 0) parts.push(`✋ ${hands.length} РУКА`);
+  
+  if (parts.length === 0) {
+    statusEl.textContent = '◌ СКАНИРОВАНИЕ...';
+    statusEl.style.color = '#0ff';
+  } else {
+    statusEl.textContent = '◉ ОБНАРУЖЕНО: ' + parts.join(' | ');
+    statusEl.style.color = '#0f0';
+  }
+}
+
+// ── Старт ───────────────────────────────
+init().catch(e => {
+  loadingEl.innerHTML = `<h2 style="color:#f00">❌ ОШИБКА</h2><p style="color:#f00">${e.message}</p><p style="color:#888;margin-top:10px">Попробуй в Chrome/Safari</p>`;
+});
+</script>
+</body>
+</html>
